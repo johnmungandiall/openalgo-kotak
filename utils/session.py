@@ -351,6 +351,51 @@ def check_session_validity(f):
     return decorated_function
 
 
+def require_user_session(f):
+    """Require a password-authenticated user, with or without a broker session.
+
+    Broker credential setup has to work BEFORE a broker is connected — that is
+    the entire point of the /broker credential form. check_session_validity()
+    requires session["logged_in"], which handle_auth_success() only sets AFTER a
+    broker login succeeds, so decorating the credential routes with it locked
+    new users out of the very form they need (401 session_expired).
+
+    A broker-connected session keeps the existing daily-expiry rules; a
+    pre-broker session only needs the authenticated username.
+    """
+
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        from flask import jsonify, request
+
+        def _reject():
+            is_ajax = (
+                request.headers.get("X-Requested-With") == "XMLHttpRequest"
+                or request.headers.get("Accept", "").startswith("application/json")
+                or request.content_type == "application/json"
+                or request.is_json
+            )
+            if is_ajax:
+                return jsonify(
+                    {
+                        "status": "error",
+                        "error": "session_expired",
+                        "message": "Your session has expired. Please log in again.",
+                    }
+                ), 401
+            return redirect(url_for("auth.login"))
+
+        if not session.get("user"):
+            return _reject()
+        if session.get("logged_in") and not is_session_valid():
+            revoke_user_tokens()
+            session.clear()
+            return _reject()
+        return f(*args, **kwargs)
+
+    return decorated_function
+
+
 def invalidate_session_if_invalid(f):
     """Decorator to invalidate session if invalid without redirecting"""
 

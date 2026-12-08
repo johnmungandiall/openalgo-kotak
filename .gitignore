@@ -126,3 +126,7 @@ workspace/**/.sample.env
 
 # Local Git worktrees created for isolated feature and documentation work.
 .worktrees/
+
+# Deploy private keys — NEVER commit (per-user EC2 key pairs)
+deploy-aws/keys/
+*.pem

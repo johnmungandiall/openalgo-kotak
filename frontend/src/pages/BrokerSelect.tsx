@@ -12,6 +12,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Input } from '@/components/ui/input'
 import { useAuthStore } from '@/stores/authStore'
 
 // All supported brokers with their display names and auth types
@@ -85,6 +86,10 @@ export default function BrokerSelect() {
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [brokerConfig, setBrokerConfig] = useState<BrokerConfig | null>(null)
+  const [apiKey, setApiKey] = useState('')
+  const [apiSecret, setApiSecret] = useState('')
+  const [savingCreds, setSavingCreds] = useState(false)
+  const [editingCreds, setEditingCreds] = useState(false)
 
   useEffect(() => {
     // Fetch broker configuration
@@ -97,8 +102,16 @@ export default function BrokerSelect() {
 
         if (data.status === 'success') {
           setBrokerConfig(data)
-          // Auto-select the configured broker
-          setSelectedBroker(data.broker_name)
+          // This deployment is Flattrade-only. The bootstrap leaves a neutral
+          // placeholder REDIRECT_URL (/zerodha/callback) so the app can boot
+          // with no API key; when that placeholder is active, default the
+          // selector to Flattrade so the credential form is visible at once.
+          if (data.broker_name === 'zerodha') {
+            setSelectedBroker('flattrade')
+          } else {
+            // Auto-select the configured broker
+            setSelectedBroker(data.broker_name)
+          }
         } else {
           setError(data.message || 'Failed to load broker configuration')
         }
@@ -111,6 +124,100 @@ export default function BrokerSelect() {
 
     fetchBrokerConfig()
   }, [])
+
+  const hasSavedKey = Boolean(brokerConfig?.broker_api_key)
+
+  const getFlattradeRedirectUrl = (): string => {
+    // Preserve the existing public origin from brokerConfig.redirect_url (the
+    // EIP-based callback already registered with Flattrade); only fall back to
+    // the browser origin when no config exists yet. A malformed/relative
+    // REDIRECT_URL must not crash the render or save handler.
+    let origin = window.location.origin
+    const existing = brokerConfig?.redirect_url
+    if (existing) {
+      try {
+        origin = new URL(existing.trim()).origin
+      } catch {
+        // Keep window.location.origin fallback if existing value is relative or invalid
+      }
+    }
+    return `${origin}/flattrade/callback`
+  }
+
+  const handleSaveCredentials = async () => {
+    const trimmedKey = apiKey.trim()
+    const trimmedSecret = apiSecret.trim()
+    const parts = trimmedKey.split(':::')
+    if (parts.length !== 2 || !parts[0].trim() || !parts[1].trim()) {
+      setError('API Key must be in the format client_id:::api_key')
+      return
+    }
+    if (!trimmedSecret) {
+      setError('Enter your Flattrade API Secret.')
+      return
+    }
+
+    setSavingCreds(true)
+    setError(null)
+    try {
+      const csrfRes = await fetch('/auth/csrf-token', { credentials: 'include' })
+      const csrfData = await csrfRes.json()
+      const res = await fetch('/api/broker/credentials', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(csrfData?.csrf_token ? { 'X-CSRFToken': csrfData.csrf_token } : {}),
+        },
+        credentials: 'include',
+        body: JSON.stringify({
+          broker_api_key: trimmedKey,
+          broker_api_secret: trimmedSecret,
+          redirect_url: getFlattradeRedirectUrl(),
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) {
+        throw new Error(data.message || data.error || 'Failed to save credentials')
+      }
+
+      let updatedConfig: BrokerConfig | null = null
+      for (let i = 0; i < 15; i++) {
+        await new Promise((r) => setTimeout(r, 1000))
+        try {
+          const cfgRes = await fetch('/auth/broker-config', { credentials: 'include' })
+          if (cfgRes.ok) {
+            const cfg = await cfgRes.json()
+            if (
+              cfg.status === 'success' &&
+              getFlattradeApiKey(cfg.broker_api_key) ===
+                getFlattradeApiKey(trimmedKey) &&
+              cfg.broker_name === 'flattrade'
+            ) {
+              updatedConfig = cfg
+              break
+            }
+          }
+        } catch {
+          // backend restarting; keep polling
+        }
+      }
+
+      if (!updatedConfig) {
+        throw new Error(
+          'Credentials saved, but server restart timed out. Refresh and try again.'
+        )
+      }
+
+      setBrokerConfig(updatedConfig)
+      setApiKey('')
+      setApiSecret('')
+      setEditingCreds(false)
+    } catch (error: unknown) {
+      setError(error instanceof Error ? error.message : 'Error saving broker credentials')
+    } finally {
+      setSavingCreds(false)
+    }
+  }
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
@@ -129,7 +236,6 @@ export default function BrokerSelect() {
     let loginUrl = ''
 
     const { broker_api_key, redirect_url } = brokerConfig
-
     // Build login URL based on broker type (matching original broker.html logic)
     switch (selectedBroker) {
       case 'fivepaisa':
@@ -176,7 +282,13 @@ export default function BrokerSelect() {
 
       case 'flattrade': {
         const flattradeApiKey = getFlattradeApiKey(broker_api_key)
-        loginUrl = `https://auth.flattrade.in/?app_key=${flattradeApiKey}`
+        if (!flattradeApiKey || !broker_api_key) {
+          setError('Save your Flattrade API Key and Secret before connecting.')
+          setEditingCreds(true)
+          setIsSubmitting(false)
+          return
+        }
+        loginUrl = `https://auth.flattrade.in/?app_key=${encodeURIComponent(flattradeApiKey)}`
         break
       }
 
@@ -279,7 +391,11 @@ export default function BrokerSelect() {
                     </SelectTrigger>
                     <SelectContent>
                       {allBrokers
-                        .filter((broker) => broker.id === brokerConfig?.broker_name)
+                        .filter(
+                          (broker) =>
+                            broker.id === brokerConfig?.broker_name ||
+                            broker.id === 'flattrade'
+                        )
                         .map((broker) => (
                           <SelectItem key={broker.id} value={broker.id}>
                             {broker.name}
@@ -288,6 +404,101 @@ export default function BrokerSelect() {
                     </SelectContent>
                   </Select>
                 </div>
+
+                {selectedBroker === 'flattrade' && (
+                  <div className="space-y-4">
+                    {brokerConfig?.redirect_url && (
+                      <Alert>
+                        <AlertDescription className="text-xs">
+                          Set this Redirect URL in{' '}
+                          <a
+                            href="https://wall.flattrade.in"
+                            target="_blank"
+                            rel="noreferrer"
+                            className="underline font-medium"
+                          >
+                            wall.flattrade.in
+                          </a>
+                          :{' '}
+                          <code className="select-all font-mono">
+                            {getFlattradeRedirectUrl()}
+                          </code>
+                        </AlertDescription>
+                      </Alert>
+                    )}
+
+                    {!hasSavedKey || editingCreds ? (
+                      <div className="space-y-3 rounded-md border p-4">
+                        <div className="space-y-1">
+                          <Label htmlFor="flattrade-api-key">Flattrade API Key</Label>
+                          <Input
+                            id="flattrade-api-key"
+                            type="text"
+                            placeholder="client_id:::api_key"
+                            value={apiKey}
+                            onChange={(e) => setApiKey(e.target.value)}
+                            disabled={savingCreds}
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label htmlFor="flattrade-api-secret">
+                            Flattrade API Secret
+                          </Label>
+                          <Input
+                            id="flattrade-api-secret"
+                            type="password"
+                            placeholder="Enter API Secret"
+                            value={apiSecret}
+                            onChange={(e) => setApiSecret(e.target.value)}
+                            disabled={savingCreds}
+                          />
+                        </div>
+                        <div className="flex gap-2">
+                          <Button
+                            type="button"
+                            onClick={handleSaveCredentials}
+                            disabled={
+                              savingCreds || !apiKey.trim() || !apiSecret.trim()
+                            }
+                            className="w-full"
+                          >
+                            {savingCreds ? 'Saving & Restarting...' : 'Save Credentials'}
+                          </Button>
+                          {hasSavedKey && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              onClick={() => setEditingCreds(false)}
+                              disabled={savingCreds}
+                            >
+                              Cancel
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between rounded-md border px-3 py-2 text-sm">
+                        <span>
+                          API Key configured:{' '}
+                          <code className="font-mono">
+                            {getFlattradeApiKey(brokerConfig?.broker_api_key ?? '').slice(0, 6)}...
+                          </code>
+                        </span>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => {
+                            setApiKey(brokerConfig?.broker_api_key ?? '')
+                            setEditingCreds(true)
+                          }}
+                        >
+                          Edit
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {(selectedBroker === 'zerodha' || selectedBroker === 'dhan') && (
                   <Alert className="border-amber-500/50 bg-amber-500/10">
@@ -300,7 +511,16 @@ export default function BrokerSelect() {
                   </Alert>
                 )}
 
-                <Button type="submit" className="w-full" disabled={!selectedBroker || isSubmitting}>
+                <Button
+                  type="submit"
+                  className="w-full"
+                  disabled={
+                    !selectedBroker ||
+                    isSubmitting ||
+                    savingCreds ||
+                    (selectedBroker === 'flattrade' && (!hasSavedKey || editingCreds))
+                  }
+                >
                   {isSubmitting ? (
                     <>
                       <Loader2 className="mr-2 h-4 w-4 animate-spin" />

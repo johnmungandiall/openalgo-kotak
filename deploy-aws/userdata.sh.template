@@ -1,0 +1,129 @@
+#!/bin/bash
+# OpenAlgo instance bootstrap (runs as root via EC2 UserData).
+# Placeholders __BUCKET__ / __KEY__ are substituted by deploy-openalgo-users.ps1
+set -euo pipefail
+exec > /var/log/openalgo-bootstrap.log 2>&1
+
+BUCKET="__BUCKET__"
+ZIPKEY="__KEY__"
+
+echo "=== [1/8] System packages ==="
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get upgrade -y
+apt-get install -y python3 python3-venv python3-pip python3-full git curl unzip awscli nginx
+
+echo "=== [2/8] Timezone (IST) ==="
+timedatectl set-timezone Asia/Kolkata || true
+
+echo "=== [3/8] Fetch fixed OpenAlgo source from S3 ==="
+mkdir -p /var/python/openalgo
+aws s3 cp "s3://${BUCKET}/${ZIPKEY}" /tmp/openalgo.tar.gz
+mkdir -p /tmp/openalgo-src
+tar -xzf /tmp/openalgo.tar.gz -C /tmp/openalgo-src
+cp -a /tmp/openalgo-src/. /var/python/openalgo/
+cd /var/python/openalgo
+
+echo "=== [4/8] Python env + dependencies ==="
+python3 -m venv .venv
+export PATH="$PWD/.venv/bin:$PATH"
+if ! command -v uv >/dev/null 2>&1; then
+    python3 -m pip install --break-system-packages uv
+fi
+uv pip install --python .venv/bin/python -r requirements-nginx.txt
+uv pip install --python .venv/bin/python "gunicorn>=25.0,<26" eventlet
+
+echo "=== [5/8] .env configuration ==="
+cp .sample.env .env
+PUBLIC_IP=$(curl -s -H "X-aws-ec2-metadata-token: $(curl -s -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')" http://169.254.169.254/latest/meta-data/public-ipv4)
+sed -i -E "s|^HOST_SERVER[[:space:]]*=.*|HOST_SERVER = 'http://${PUBLIC_IP}:5000'|g" .env
+sed -i -E "s|^CORS_ALLOWED_ORIGINS[[:space:]]*=.*|CORS_ALLOWED_ORIGINS = 'http://${PUBLIC_IP}:5000'|g" .env
+# Direct :5000 exposure, no proxy: keep TRUST_PROXY_HEADERS=FALSE to
+# prevent spoofed X-Forwarded-* bypassing IP rate-limits/URL generation.
+sed -i -E "s|^TRUST_PROXY_HEADERS[[:space:]]*=.*|TRUST_PROXY_HEADERS = 'FALSE'|g" .env
+# No API key is seeded: each user creates theirs at wall.flattrade.in
+# using their static IP + callback URL, then enters it via Broker Configuration.
+# Boot with an empty key and a neutral interim broker (the app refuses to
+# start with an empty Flattrade key); saving Flattrade in Broker Config
+# rewrites REDIRECT_URL + key and the env-watcher restarts the service.
+sed -i -E "s|^BROKER_API_KEY[[:space:]]*=.*|BROKER_API_KEY = ''|g" .env
+sed -i -E "s|^BROKER_API_SECRET[[:space:]]*=.*|BROKER_API_SECRET = ''|g" .env
+sed -i -E "s|^REDIRECT_URL[[:space:]]*=.*|REDIRECT_URL = 'http://${PUBLIC_IP}:5000/zerodha/callback'|g" .env
+# Fresh, per-user databases/keys/logs
+mkdir -p db keys log tmp/numba_cache tmp/matplotlib strategies/scripts
+rm -f db/*.db db/*.db-shm db/*.db-wal db/*.duckdb keys/* log/* 2>/dev/null || true
+APP_KEY=$(python3 -c "import secrets;print(secrets.token_hex(32))")
+PEPPER=$(python3 -c "import secrets;print(secrets.token_hex(32))")
+sed -i "s|OPENALGO_PLACEHOLDER_APP_KEY_REGENERATE_BEFORE_USE|${APP_KEY}|g" .env
+sed -i "s|OPENALGO_PLACEHOLDER_API_KEY_PEPPER_REGENERATE_BEFORE_USE|${PEPPER}|g" .env
+chmod 600 .env
+
+echo "=== [6/8] systemd service ==="
+cat > /etc/systemd/system/openalgo.service <<'SVC'
+[Unit]
+Description=OpenAlgo
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/var/python/openalgo
+Environment=PATH=/var/python/openalgo/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=NUMBA_CACHE_DIR=/var/python/openalgo/tmp/numba_cache
+Environment=LLVMLITE_TMPDIR=/var/python/openalgo/tmp
+Environment=TMPDIR=/var/python/openalgo/tmp
+Environment=MPLCONFIGDIR=/var/python/openalgo/tmp/matplotlib
+Environment=OPENBLAS_NUM_THREADS=2
+Environment=OMP_NUM_THREADS=2
+Environment=MKL_NUM_THREADS=2
+Environment=NUMEXPR_NUM_THREADS=2
+Environment=NUMBA_NUM_THREADS=2
+ExecStart=/var/python/openalgo/.venv/bin/gunicorn --worker-class eventlet -w 1 --bind 0.0.0.0:5000 --timeout 300 --log-level info app:app
+Restart=always
+RestartSec=5
+TimeoutSec=300
+
+[Install]
+WantedBy=multi-user.target
+SVC
+systemctl daemon-reload
+systemctl enable --now openalgo
+
+# Auto-restart on .env change (systemd path unit; debounced, higher burst limit)
+cat > /etc/systemd/system/openalgo-restart.service <<'EOF'
+[Unit]
+Description=Restart OpenAlgo when .env changes
+StartLimitIntervalSec=60
+StartLimitBurst=20
+
+[Service]
+Type=oneshot
+ExecStartPre=/bin/sleep 2
+ExecStart=/bin/systemctl restart openalgo.service
+EOF
+cat > /etc/systemd/system/openalgo-env.path <<'EOF'
+[Unit]
+Description=Watch OpenAlgo .env for changes
+[Path]
+PathModified=/var/python/openalgo/.env
+Unit=openalgo-restart.service
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now openalgo-env.path
+
+echo "=== [7/8] Firewall ==="
+ufw allow ssh 2>/dev/null || true
+ufw allow 5000/tcp 2>/dev/null || true
+ufw --force enable 2>/dev/null || true
+
+echo "=== [8/8] Health wait ==="
+HTTP_CODE="000"
+for i in $(seq 1 60); do
+    HTTP_CODE=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5000/auth/check-setup || echo 000)
+    if [ "$HTTP_CODE" = "200" ]; then
+        break
+    fi
+    sleep 10
+done
+echo "BOOTSTRAP_COMPLETE public_ip=${PUBLIC_IP} http_code=${HTTP_CODE}"
